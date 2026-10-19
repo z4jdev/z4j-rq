@@ -9,11 +9,13 @@ captured it.
 Security notes:
 
 - We **never** pass ``job.args`` or ``job.kwargs`` through unchanged.
-  RQ defaults to pickle for job args; deserializing and forwarding
-  them would (a) violate the no-pickle rule and
-  (b) leak whatever the user put in there. Instead we forward
-  ``job.description`` (RQ's own string repr - already redacted of
-  type info) plus the redacted result/exception summary.
+  RQ defaults to pickle for job args; forwarding them would (a) put
+  pickled objects on the wire and (b) leak whatever the user put in
+  there. Instead we forward a description plus the redacted
+  result/exception summary. RQ's default description is the call string
+  ``func(arg, key='value')``, which carries the arguments as text, so
+  :func:`_description` parses it (without evaluating it) and redacts
+  keyword and dict values whose name matches a key pattern.
 - The redaction engine runs again on the brain (defense in depth),
   but the agent must not transmit anything it would not want
   ingested.
@@ -21,6 +23,7 @@ Security notes:
 
 from __future__ import annotations
 
+import ast
 import functools
 import logging
 from collections.abc import Callable
@@ -30,6 +33,7 @@ from uuid import uuid4
 
 from z4j_core.models import Event, EventKind
 from z4j_core.redaction.engine import RedactionEngine
+from z4j_core.redaction.markers import REDACTED
 
 from z4j_rq.meta import TaskMeta, get_meta
 
@@ -183,7 +187,7 @@ def build_event(
     func_name = _safe_str(getattr(job, "func_name", "unknown"))
     queue_name = _safe_str(getattr(job, "origin", "default"))
     description = _safe_truncate(
-        _safe_str(getattr(job, "description", "")),
+        _description(job, func_name, redaction),
         _MAX_DESCRIPTION_BYTES,
     )
     # Worker identity - RQ stamps ``worker_name`` onto a Job when a
@@ -238,6 +242,74 @@ def build_event(
         occurred_at=occurred_at,
         data=payload,
     )
+
+
+def _description(job: Any, func_name: str, redaction: RedactionEngine) -> str:
+    """Return the job's description with keyed secrets redacted.
+
+    RQ's default ``Job.description`` is the call string
+    ``func(1, password='hunter2')`` (``rq.utils.get_call_string``): the
+    arguments as their reprs, in plain text. Key patterns never see a key
+    inside a string, so a secret passed as a keyword or inside a dict
+    literal left the agent as written. The event path must not read
+    ``job.args`` / ``job.kwargs`` (see the tripwire above), so the call
+    string is parsed as an expression (never evaluated) and every keyword
+    argument and string-keyed dict entry whose name matches a key pattern
+    is replaced with the redaction marker. A description the application
+    set itself is kept; the payload scrub still applies the value patterns
+    to whatever is returned. A call string that does not parse keeps only
+    the callable, ``func(...)``.
+    """
+    raw = _safe_str(getattr(job, "description", ""))
+    prefix = f"{func_name}("
+    if not raw.startswith(prefix):
+        return raw
+    if len(raw) > _MAX_PARSED_DESCRIPTION_BYTES:
+        return f"{func_name}(...)"
+    try:
+        call = ast.parse(raw, mode="eval").body
+        if not isinstance(call, ast.Call):
+            return f"{func_name}(...)"
+        _KeyedValueRedactor(redaction).visit(call)
+        parts = [ast.unparse(arg) for arg in call.args]
+        for keyword in call.keywords:
+            if keyword.arg is None:
+                return f"{func_name}(...)"
+            parts.append(f"{keyword.arg}={ast.unparse(keyword.value)}")
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return f"{func_name}(...)"
+    return f"{func_name}({', '.join(parts)})"
+
+
+#: A call string longer than this is not parsed; only the callable is kept.
+_MAX_PARSED_DESCRIPTION_BYTES = 65_536
+
+
+class _KeyedValueRedactor(ast.NodeTransformer):
+    """Replace values whose keyword or string dict key is a secret name."""
+
+    def __init__(self, redaction: RedactionEngine) -> None:
+        self._redaction = redaction
+
+    def _secret(self, name: object) -> bool:
+        return isinstance(name, str) and self._redaction.key_matches(name)
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        self.generic_visit(node)
+        for keyword in node.keywords:
+            if self._secret(keyword.arg):
+                keyword.value = ast.Constant(REDACTED)
+        return node
+
+    def visit_Dict(self, node: ast.Dict) -> ast.AST:
+        self.generic_visit(node)
+        node.values = [
+            ast.Constant(REDACTED)
+            if isinstance(key, ast.Constant) and self._secret(key.value)
+            else value
+            for key, value in zip(node.keys, node.values, strict=True)
+        ]
+        return node
 
 
 def _current_worker_name() -> str:

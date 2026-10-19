@@ -21,8 +21,8 @@ Full per-adapter matrix at <https://docs.z4j.com/reference/compatibility/>.
 
 | Capability | Notes |
 |---|---|
-| Job lifecycle events | started, succeeded, failed, revoked (canceled) |
-| Job discovery | runtime registry of queue names + worker introspection |
+| Job lifecycle events | started, succeeded, failed (a stopped job is reported as failed; revoked only through the opt-in `capture_stopped` job callback) |
+| Job discovery | task names observed in recent jobs on each known queue and in its started, finished and failed registries |
 | Submit / retry / cancel | direct against the RQ queue |
 | Bulk retry | retries brain-resolved, project-owned explicit IDs by reference; never sweeps the broker-wide failed registry |
 | Purge queue | with confirm-token guard |
@@ -70,9 +70,10 @@ pip install z4j-bare    z4j-rq z4j-rqscheduler   # framework-free worker
   remain useful with either worker.
 - Lifecycle-capture failures are isolated from RQ workers and job hooks;
   capture hooks make no brain network request inline.
-- The in-process event queue and SQLite outbound buffer are bounded. Queue
-  overflow drops new events and buffer pressure evicts oldest rows; both losses
-  are logged.
+- The in-process event queue and SQLite outbound buffer are bounded. A full
+  queue evicts its oldest queued event to admit the new one, up to three
+  times. Queue overflow drops new events only if that cannot make room.
+  Buffer pressure evicts oldest rows. Every loss is logged.
 
 ## Documentation
 
@@ -80,9 +81,9 @@ Full docs at [docs.z4j.com/engines/rq/](https://docs.z4j.com/engines/rq/).
 
 ## License
 
-Apache-2.0, see [LICENSE](LICENSE).
+Apache-2.0, see [LICENSE](https://github.com/z4jdev/z4j-rq/blob/main/LICENSE).
 The fork boundary adapted from RQ retains its BSD-2-Clause notice in
-[`RQ_LICENSE`](src/z4j_rq/RQ_LICENSE), included in the installed package.
+[`RQ_LICENSE`](https://github.com/z4jdev/z4j-rq/blob/main/src/z4j_rq/RQ_LICENSE), included in the installed package.
 
 ## Links
 
@@ -90,5 +91,5 @@ The fork boundary adapted from RQ retains its BSD-2-Clause notice in
 - Documentation: https://docs.z4j.com
 - PyPI: https://pypi.org/project/z4j-rq/
 - Issues: https://github.com/z4jdev/z4j-rq/issues
-- Changelog: [CHANGELOG.md](CHANGELOG.md)
-- Security: security@z4j.com (see [SECURITY.md](SECURITY.md))
+- Changelog: [CHANGELOG.md](https://github.com/z4jdev/z4j-rq/blob/main/CHANGELOG.md)
+- Security: security@z4j.com (see [SECURITY.md](https://github.com/z4jdev/z4j-rq/blob/main/SECURITY.md))

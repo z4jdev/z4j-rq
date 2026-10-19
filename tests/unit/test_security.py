@@ -49,6 +49,67 @@ class TestMapperDoesNotForwardArgsOrKwargs:
         assert "sk_live_DO_NOT_LEAK" not in flat
         assert "hunter2" not in flat
 
+    def test_secret_in_rq_call_string_description_does_not_leak(self, queued_job):
+        # A real RQ job's default description IS the call string built from
+        # its arguments (rq.utils.get_call_string), so a secret keyword sits
+        # in it as plain text that key patterns never see. The event path
+        # may not read job.args/kwargs, so only this text is available.
+        queued_job.func_name = "myapp.tasks.send"
+        queued_job.description = (
+            "myapp.tasks.send(1, api_key='abc123def', password='hunter2', user='bob')"
+        )
+        ev = build_event(
+            kind=EventKind.TASK_STARTED,
+            job=queued_job,
+            redaction=RedactionEngine(),
+        )
+        flat = repr(ev.data)
+        assert "hunter2" not in flat
+        assert "abc123def" not in flat
+        # Non-secret arguments keep the call-string shape operators read.
+        assert ev.data["description"] == (
+            "myapp.tasks.send(1, api_key='[REDACTED]', password='[REDACTED]', user='bob')"
+        )
+
+    def test_application_description_is_kept(self, queued_job):
+        queued_job.kwargs = {"password": "hunter2"}
+        queued_job.description = "nightly invoice run"
+        ev = build_event(
+            kind=EventKind.TASK_STARTED,
+            job=queued_job,
+            redaction=RedactionEngine(),
+        )
+        assert ev.data["description"] == "nightly invoice run"
+
+    def test_secret_key_inside_a_dict_argument_is_redacted(self, queued_job):
+        queued_job.func_name = "myapp.tasks.charge"
+        queued_job.description = (
+            "myapp.tasks.charge({'card': {'token': 'tok_live_abc'}, 'amount': 5})"
+        )
+        ev = build_event(
+            kind=EventKind.TASK_STARTED,
+            job=queued_job,
+            redaction=RedactionEngine(),
+        )
+        assert "tok_live_abc" not in repr(ev.data)
+        assert ev.data["description"] == (
+            "myapp.tasks.charge({'card': {'token': '[REDACTED]'}, 'amount': 5})"
+        )
+
+    def test_unparseable_call_string_keeps_only_the_callable(self, queued_job):
+        # An argument whose repr is not an expression (a default object
+        # repr) cannot be parsed, so no part of the argument list ships.
+        queued_job.func_name = "myapp.tasks.send"
+        queued_job.description = (
+            "myapp.tasks.send(<myapp.Client object at 0x7f>, password='hunter2')"
+        )
+        ev = build_event(
+            kind=EventKind.TASK_STARTED,
+            job=queued_job,
+            redaction=RedactionEngine(),
+        )
+        assert ev.data["description"] == "myapp.tasks.send(...)"
+
     def test_secret_in_positional_args_does_not_leak(self, queued_job):
         queued_job.args = ("user-1", "Bearer eyJtokenheader.payload.sig")
         ev = build_event(

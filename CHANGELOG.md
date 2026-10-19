@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.13.0 (2026-10-19)
+
+- Security: RQ's call-string description no longer carries secrets passed as keyword arguments or inside dict arguments. The description is parsed without being evaluated, matching keys are redacted, and a call string that does not parse ships as `func(...)`; the event path still never reads `job.args` or `job.kwargs`.
+- Align package version and sibling dependency floors with the coordinated 1.13.0 release.
+
 ## 1.12.1 (2026-10-05)
 
 * The requirement is `rq>=1.10.1` with no upper bound. No code change.
