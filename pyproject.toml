@@ -1,6 +1,6 @@
 [project]
 name = "z4j-rq"
-version = "1.13.0"
+version = "1.13.1"
 description = "z4j RQ queue engine adapter (Apache 2.0)"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -50,8 +50,8 @@ z4j-rq = "z4j_rq.cli:main"
 
 [project.urls]
 Changelog = "https://github.com/z4jdev/z4j-rq/blob/main/CHANGELOG.md"
-Documentation = "https://docs.z4j.com"
-Homepage = "https://z4j.com"
+Documentation = "https://z4j.dev/docs/"
+Homepage = "https://z4j.dev"
 Issues = "https://github.com/z4jdev/z4j-rq/issues"
 Source = "https://github.com/z4jdev/z4j-rq"
 

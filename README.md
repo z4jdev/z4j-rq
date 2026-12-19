@@ -4,7 +4,7 @@
 [![Python](https://img.shields.io/pypi/pyversions/z4j-rq.svg)](https://pypi.org/project/z4j-rq/)
 [![License](https://img.shields.io/pypi/l/z4j-rq.svg)](https://github.com/z4jdev/z4j-rq/blob/main/LICENSE)
 
-The RQ engine adapter for [z4j](https://z4j.com).
+The RQ engine adapter for [z4j](https://z4j.dev).
 
 Streams supported RQ job lifecycle events from your workers to z4j
 and accepts operator control actions from the dashboard. Pair with
@@ -15,18 +15,18 @@ z4j-rqscheduler to manage periodic schedules.
 - RQ 1.10.1+ (no upper bound)
 - Python 3.11+
 
-Full per-adapter matrix at <https://docs.z4j.com/reference/compatibility/>.
+Full per-adapter matrix at <https://z4j.dev/docs/reference/compatibility/>.
 
 ## What it ships
 
 | Capability | Notes |
 |---|---|
 | Job lifecycle events | started, succeeded, failed (a stopped job is reported as failed; revoked only through the opt-in `capture_stopped` job callback) |
-| Job discovery | task names observed in recent jobs on each known queue and in its started, finished and failed registries |
+| Task listing | task names come from job events: a task appears once a job of it is enqueued or run under an instrumented worker. Stored jobs are not read, because RQ keeps a job's function name only inside its encoded payload |
 | Submit / retry / cancel | direct against the RQ queue |
 | Bulk retry | retries brain-resolved, project-owned explicit IDs by reference; never sweeps the broker-wide failed registry |
 | Purge queue | with confirm-token guard |
-| Reconcile task | via Redis-backed job hash lookup |
+| Reconcile task | reads a job's plain status, end time and failure text from Redis; encoded job data and return values are never decoded in the agent |
 
 ## Install
 
@@ -77,7 +77,7 @@ pip install z4j-bare    z4j-rq z4j-rqscheduler   # framework-free worker
 
 ## Documentation
 
-Full docs at [docs.z4j.com/engines/rq/](https://docs.z4j.com/engines/rq/).
+Full docs at [z4j.dev/docs/engines/rq/](https://z4j.dev/docs/engines/rq/).
 
 ## License
 
@@ -87,8 +87,8 @@ The fork boundary adapted from RQ retains its BSD-2-Clause notice in
 
 ## Links
 
-- Homepage: https://z4j.com
-- Documentation: https://docs.z4j.com
+- Homepage: https://z4j.dev
+- Documentation: https://z4j.dev/docs/
 - PyPI: https://pypi.org/project/z4j-rq/
 - Issues: https://github.com/z4jdev/z4j-rq/issues
 - Changelog: [CHANGELOG.md](https://github.com/z4jdev/z4j-rq/blob/main/CHANGELOG.md)

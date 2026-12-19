@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.13.1 (2026-12-18)
+
+- Security: task discovery, reconciliation and the task lookup no longer
+  decode stored RQ job data.
+  - Task discovery reads no stored jobs and returns no definitions. RQ task
+    names reach z4j from job events, which is how the dashboard already lists
+    them: a task appears once a job of it is enqueued or runs under an
+    instrumented worker. Nothing to change.
+  - Reconciliation reads only a job's status, end time and failure text, the
+    text capped in size, and the task lookup only checks that the job exists.
+  - The dashboard shows the same RQ data as before: arguments, results and
+    failures come from job events. Reconciliation reads the stored failure
+    text only up to a size cap, and on RQ 2.x it now reports the job's state,
+    where it used to answer `unknown`.
+
 ## 1.13.0 (2026-10-19)
 
 - Security: RQ's call-string description no longer carries secrets passed as keyword arguments or inside dict arguments. The description is parsed without being evaluated, matching keys are redacted, and a call string that does not parse ships as `func(...)`; the event path still never reads `job.args` or `job.kwargs`.

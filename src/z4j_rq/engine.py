@@ -6,7 +6,10 @@ the user's RQ install. Wires up:
 - The worker-wrap event-capture path
   (:class:`z4j_rq.events.worker_wrap.RqWorkerHook`) plus the optional
   per-job callback path (:mod:`z4j_rq.events.callbacks`).
-- Discovery via :func:`z4j_rq.discovery.discover_runtime`.
+- Discovery via :func:`z4j_rq.discovery.discover_runtime`, which reads
+  no jobs: task names come from job events.
+- Reconciliation from plain job fields only (status, end time, failure
+  text); encoded job data is never decoded in the agent.
 - Data-plane action implementations for retry, cancel, queue purge, bounded
   bulk retry, and failed-registry requeue. Remote worker restart, rate-limit,
   and pool operations are absent; see :mod:`z4j_rq.capabilities`.
@@ -24,11 +27,15 @@ Constructor arg ``rq_app`` is duck-typed:
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import contextlib
 import logging
 import os
 import threading
+import zlib
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from typing import Any
 
 from z4j_core.errors import NotFoundError
@@ -66,6 +73,78 @@ logger = logging.getLogger("z4j.adapter.rq.engine")
 
 # Bound the wait without claiming that an in-flight broker publish was cancelled.
 _SUBMIT_TIMEOUT = 10.0
+
+# Reconciliation reads only these plain fields of a job. The job hash and
+# its result stream also hold encoded fields (the call, meta, the return
+# value) that RQ decodes with the job serializer; anyone who can write to
+# the Redis server can change them, so the agent never reads them.
+_FAILURE_TEXT_CHARS = 2000
+_FAILURE_TEXT_MAX_BYTES = 16384
+# A stored failure text bigger than this, before inflating or base64
+# decoding, is not read at all.
+_FAILURE_INPUT_MAX_BYTES = 1 << 20
+# A job's status and end time are short; a longer stored value is not read.
+_SHORT_FIELD_MAX_BYTES = 64
+_RESULTS_KEY_PREFIX = "rq:results:"
+
+
+def _as_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, bytes | bytearray):
+        return bytes(value).decode("utf-8", errors="replace")
+    return str(value)
+
+
+def _failure_text(compressed: bytes, *, plain_fallback: bool) -> str | None:
+    """Inflate a zlib-compressed failure text, never past a fixed size."""
+    try:
+        raw = zlib.decompressobj().decompress(compressed, _FAILURE_TEXT_MAX_BYTES)
+    except zlib.error:
+        if not plain_fallback:
+            return None
+        raw = compressed[:_FAILURE_TEXT_MAX_BYTES]
+    return raw.decode("utf-8", errors="replace")[:_FAILURE_TEXT_CHARS] or None
+
+
+def _read_failure_text(connection: Any, key: Any, job_id: str) -> str | None:
+    """The failure text from the job hash, else the newest result entry.
+
+    The hash field's stored length is checked before it is read, and a
+    result entry's encoded text before it is decoded.
+    """
+    if int(connection.hstrlen(key, "exc_info") or 0) <= _FAILURE_INPUT_MAX_BYTES:
+        hash_value = connection.hget(key, "exc_info")
+        if hash_value:
+            data = hash_value if isinstance(hash_value, bytes) else str(hash_value).encode()
+            text = _failure_text(data, plain_fallback=True)
+            if text:
+                return text
+    entries = connection.xrevrange(f"{_RESULTS_KEY_PREFIX}{job_id}", "+", "-", count=1)
+    if not entries:
+        return None
+    _entry_id, fields = entries[0]
+    encoded = fields.get(b"exc_string", fields.get("exc_string"))
+    if not encoded or len(encoded) > _FAILURE_INPUT_MAX_BYTES:
+        return None
+    try:
+        compressed = base64.b64decode(encoded, validate=False)
+    except (binascii.Error, ValueError):
+        return None
+    return _failure_text(compressed, plain_fallback=False)
+
+
+def _parse_ended_at(value: Any) -> str | None:
+    text = _as_text(value)
+    if not text:
+        return None
+    try:
+        ended = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if ended.tzinfo is None:
+        ended = ended.replace(tzinfo=UTC)  # RQ stores UTC
+    return ended.isoformat()
 
 
 class RqEngineAdapter:
@@ -203,7 +282,11 @@ class RqEngineAdapter:
         self,
         hints: DiscoveryHints | None = None,
     ) -> list[TaskDefinition]:
-        """Return distinct ``TaskDefinition``s observed in the rq_app."""
+        """Return no definitions: RQ task names come from job events.
+
+        RQ keeps a job's function name only inside its encoded payload,
+        so discovery reads no jobs (see :mod:`z4j_rq.discovery`).
+        """
         return discover_runtime(self.rq_app)
 
     async def subscribe_registry_changes(
@@ -252,9 +335,11 @@ class RqEngineAdapter:
     async def reconcile_task(self, task_id: str) -> CommandResult:
         """Query the RQ Job store for authoritative state.
 
-        Called by the brain's ReconciliationWorker. RQ has a
-        first-class result backend (every Job is a Redis hash with
-        ``status`` / ``ended_at`` / ``exc_info``).
+        Called by the brain's ReconciliationWorker. Every RQ job is a
+        Redis hash; this reads its plain ``status`` and ``ended_at``
+        fields and, for a failure, the compressed failure text from the
+        hash or the job's newest result entry. Nothing that RQ decodes
+        with the job serializer is read, so no job data is decoded here.
         """
         state_map = {
             "queued": "pending",
@@ -291,9 +376,20 @@ class RqEngineAdapter:
                     "exception": "no connection available",
                 },
             )
+        key = Job.key_for(task_id)
         try:
-            job = Job.fetch(task_id, connection=connection)
+            if any(
+                int(connection.hstrlen(key, field) or 0) > _SHORT_FIELD_MAX_BYTES
+                for field in ("status", "ended_at")
+            ):
+                # Not a value RQ writes: answer unknown without reading it.
+                raw_status, raw_ended_at = None, None
+            else:
+                raw_status, raw_ended_at = connection.hmget(key, "status", "ended_at")
+            missing = raw_status is None and not connection.exists(key)
         except Exception:
+            missing = True
+        if missing:
             # RQ prunes finished jobs after a TTL; a missing Job is
             # canonical "unknown" - brain leaves its own state alone.
             return CommandResult(
@@ -305,22 +401,14 @@ class RqEngineAdapter:
                     "exception": None,
                 },
             )
-        raw_status = ""
-        with contextlib.suppress(Exception):
-            raw_status = str(job.get_status()).lower()
-        engine_state = state_map.get(raw_status, "unknown")
-        finished_at: str | None = None
-        try:
-            if job.ended_at is not None:
-                finished_at = job.ended_at.isoformat()
-        except Exception:  # noqa: S110  best-effort ended_at
-            pass
+        raw_text = (_as_text(raw_status) or "").lower()
+        raw_status_name = raw_text.rsplit(".", 1)[-1]  # "JobStatus.FAILED" in some RQ versions
+        engine_state = state_map.get(raw_status_name, "unknown")
+        finished_at = _parse_ended_at(raw_ended_at)
         exc_info: str | None = None
-        try:
-            if engine_state == "failure" and job.exc_info:
-                exc_info = str(job.exc_info)[:2000]
-        except Exception:  # noqa: S110  best-effort exc_info
-            pass
+        if engine_state == "failure":
+            with contextlib.suppress(Exception):
+                exc_info = _read_failure_text(connection, key, task_id)
         return CommandResult(
             status="success",
             result={
@@ -341,10 +429,13 @@ class RqEngineAdapter:
             connection = self.rq_app
         if connection is None:
             return None
+        # Existence only: fetching the job would decode its stored fields.
         try:
-            Job.fetch(task_id, connection=connection)
+            exists = bool(connection.exists(Job.key_for(task_id)))
         except Exception as exc:
             raise NotFoundError(f"task {task_id!r} not found") from exc
+        if not exists:
+            raise NotFoundError(f"task {task_id!r} not found")
         # The brain owns the authoritative Task state - adapter
         # returns None to indicate "task exists, brain has the data".
         return None
